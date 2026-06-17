@@ -3,6 +3,8 @@ from __future__ import annotations
 import sys
 import argparse
 import logging
+import time
+import json
 from typing import List, Dict, Any
 
 from googleapiclient.discovery import build
@@ -45,7 +47,28 @@ def list_my_subscriptions(youtube) -> List[Dict[str, Any]]:
             maxResults=50,
             pageToken=page_token
         )
-        response = request.execute()
+        try:
+            response = request.execute()
+        except HttpError as e:
+            # Essayer d'identifier la raison (ex: quotaExceeded)
+            reason = None
+            try:
+                payload = json.loads(e.content.decode())
+                errors = payload.get("error", {}).get("errors", [])
+                if errors:
+                    reason = errors[0].get("reason")
+            except Exception:
+                reason = None
+
+            if reason == "quotaExceeded":
+                print(
+                    f"Quota dépassé lors de la récupération des abonnements après {len(subscriptions)} items.\n"
+                    f"Raison API: {e}\n"
+                )
+                # On renvoie les abonnements déjà collectés plutôt que de planter
+                break
+            # Pour les autres erreurs, on ré-émet l'exception pour laisser la gestion
+            raise
 
         items = response.get("items", [])
         subscriptions.extend(items)
@@ -55,6 +78,32 @@ def list_my_subscriptions(youtube) -> List[Dict[str, Any]]:
             break
 
     return subscriptions
+
+
+def get_subscriptions_count(youtube) -> int:
+    """Récupère le nombre total d'abonnements via `pageInfo.totalResults` si disponible.
+
+    Retourne -1 si impossible à récupérer.
+    """
+    try:
+        request = youtube.subscriptions().list(part="snippet", mine=True, maxResults=1)
+        response = request.execute()
+        total = response.get("pageInfo", {}).get("totalResults")
+        if total is not None:
+            return int(total)
+    except HttpError as e:
+        # On ignore l'exception ici ; l'appelant traitera l'affichage.
+        try:
+            payload = json.loads(e.content.decode())
+            errors = payload.get("error", {}).get("errors", [])
+            if errors and errors[0].get("reason") == "quotaExceeded":
+                print("Erreur: quota dépassé lors de la récupération du nombre d'abonnements.")
+            else:
+                print(f"Erreur lors de la récupération du nombre d'abonnements : {e}")
+        except Exception:
+            print(f"Erreur lors de la récupération du nombre d'abonnements : {e}")
+
+    return -1
 
 
 def ask_yes_no(prompt: str) -> bool:
@@ -83,6 +132,7 @@ def unsubscribe_interactively(
 
     print(f"\n{len(subscriptions)} abonnement(s) trouvé(s) :\n")
 
+    stop_deleting = False
     for index, sub in enumerate(subscriptions, start=1):
         snippet = sub.get("snippet", {})
         title = snippet.get("title", "Sans titre")
@@ -97,6 +147,10 @@ def unsubscribe_interactively(
             print("    Impossible de supprimer : ID d'abonnement manquant.\n")
             continue
 
+        if stop_deleting:
+            print("    ⚠️ Suppressions désactivées (quota dépassé précédemment).\n")
+            continue
+
         do_unsubscribe = yes_all or (not dry_run and ask_yes_no("    Se désabonner ? [o/N] : "))
 
         if dry_run:
@@ -108,6 +162,25 @@ def unsubscribe_interactively(
                 youtube.subscriptions().delete(id=subscription_id).execute()
                 print("    ✅ Désabonnement effectué.\n")
             except HttpError as e:
+                # Identifier la raison si possible
+                reason = None
+                try:
+                    payload = json.loads(e.content.decode())
+                    errors = payload.get("error", {}).get("errors", [])
+                    if errors:
+                        reason = errors[0].get("reason")
+                except Exception:
+                    reason = None
+
+                if reason == "quotaExceeded":
+                    print(
+                        f"    ❌ Quota dépassé à l'item {index} — les suppressions sont désormais désactivées.\n"
+                    )
+                    stop_deleting = True
+                    # Ne relancer pas l'exception, mais continuer à afficher le reste
+                    continue
+
+                # Erreurs transitoires ou autres : on affiche et on continue
                 print(f"    ❌ Erreur API : {e}\n")
         else:
             print("    ↷ Abonnement conservé.\n")
@@ -128,6 +201,14 @@ def main() -> None:
 
     try:
         youtube = get_authenticated_service(args.client_secrets)
+
+        # Afficher le nombre total d'abonnements avant de télécharger la liste complète
+        total = get_subscriptions_count(youtube)
+        if total >= 0:
+            print(f"\nCompte abonné à {total} chaîne(s).\n")
+        else:
+            print("\nNombre d'abonnements : inconnu (erreur API).\n")
+
         try:
             subscriptions = list_my_subscriptions(youtube)
         except HttpError as e:
